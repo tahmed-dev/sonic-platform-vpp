@@ -26,6 +26,29 @@ function upd_startup()
     [ "$DPDK_DISABLE" != "y" ] && echo "$*" >> $TMP_FILE
 }
 
+function pci_id()
+{
+    cat /sys/bus/pci/devices/$1/$2 2>/dev/null
+}
+
+# Legacy e1000 (8254x), the devices of Linux's e1000 driver. DPDK's em driver
+# offers them two queues, but QEMU's e1000 has one, so what VPP sends on the
+# second queue is never sent.
+function is_e1000()
+{
+    [ "$(pci_id $1 vendor)" == "0x8086" ] || return 1
+    case "$(pci_id $1 device)" in
+	0x1000|0x1001|0x1004|0x1008|0x1009|0x100[c-f]|0x101[0-9a]|0x101[de]|0x102[6-8]|\
+	0x107[5-9a-c]|0x108a|0x1099|0x10b5|0x2e6e) return 0 ;;
+    esac
+    return 1
+}
+
+function is_virtio_net()
+{
+    [ "$(pci_id $1 vendor)" == "0x1af4" ] && [[ " 0x1000 0x1041 " == *" $(pci_id $1 device) "* ]]
+}
+
 # Renders a "<stanza> { <feature> <on|off> ... }" block from a comma-separated
 # <feature>=<on|off> list that a platform sets in /etc/sonic/vpp/syncd_vpp_env.
 # $2 is the variable name, used only for the error message.
@@ -84,10 +107,21 @@ if [ "x$VPP_WORKERS" != "x" ]; then
     sed -i -E -e "s/^([[:space:]]*)workers[[:space:]]+[0-9]+/\1workers $VPP_WORKERS/" $TMP_FILE
 fi
 
+WORKERS=$(sed -n -E 's/^[[:space:]]*workers[[:space:]]+([0-9]+).*/\1/p' $TMP_FILE | head -1)
+THREADS=$((1 + ${WORKERS:-0}))
+
+# Every buffer the DPDK rings can hold comes from the pool: an RX ring stays
+# full, and a TX ring frees its buffers only once nearly full. A pool smaller
+# than its rings drains, and VPP then stops sending.
+RX_DESC=1024     # VPP's num-rx-desc default
+TX_DESC=4096
+VIRTIO_DESC=256  # QEMU sizes the rings of virtio-net itself: rx/tx_queue_size, 256 by default
+RING_BUF=0
+
 IDX=0
 upd_startup """dpdk {
 	dev default {
-	    num-tx-desc 4096
+	    num-tx-desc $TX_DESC
 	}
 	"""
 for port in ${portlist[@]};
@@ -96,19 +130,36 @@ do
 	echo "create host-interface name $port" >> $STARTUP_CFG
 	continue
     fi
-    upd_startup """
+    # VPP gives a port a TX queue per thread, unless told or the device has fewer.
+    if is_e1000 $port; then
+	upd_startup """
+	dev $port {
+	    name ${HWIFNAME}${IDX}
+	    num-tx-queues 1
+	}
+	"""
+	RING_BUF=$((RING_BUF + RX_DESC + TX_DESC))
+    else
+	upd_startup """
 	dev $port {
 	    name ${HWIFNAME}${IDX}
 	}
 	"""
+	if is_virtio_net $port; then
+	    RING_BUF=$((RING_BUF + VIRTIO_DESC * (1 + THREADS)))
+	else
+	    RING_BUF=$((RING_BUF + RX_DESC + TX_DESC * THREADS))
+	fi
+    fi
     IDX=$((IDX + 1))
 done
 upd_startup "}"
 
 sed -i -e "s,VPP_STARTUP_CONFIG,$STARTUP_CFG,g" $TMP_FILE
 
+# PERPORT_BUF is for the packets in flight, on top of the rings.
 PERPORT_BUF=${PERPORT_BUF:=2048}
-TOTBUF=$((PERPORT_BUF * SONIC_NUM_PORTS))
+TOTBUF=$((PERPORT_BUF * SONIC_NUM_PORTS + RING_BUF))
 
 echo "buffers {" >> $TMP_FILE
 echo "    buffers-per-numa $TOTBUF" >> $TMP_FILE
@@ -119,11 +170,9 @@ add_feature_config "sonic-ext" SONIC_EXT_CONFIG "$SONIC_EXT_CONFIG"
 add_feature_config "ip-validate" IP_VALIDATE_CONFIG "$IP_VALIDATE_CONFIG"
 
 if [ "$DPDK_DISABLE" != "y" ]; then
-    if [ $IDX -le 6 ]; then
-	NHPG=12
-    else
-	NHPG=$((IDX * 2))
-    fi
+    # The buffer pool, at about 2.5 KiB a buffer, and DPDK's own memory
+    NHPG=$((TOTBUF * 5 / 2 / 2048 + 8))
+    [ $NHPG -ge 12 ] || NHPG=12
     echo $NHPG > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
 fi
 
