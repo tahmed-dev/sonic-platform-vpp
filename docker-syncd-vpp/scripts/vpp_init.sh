@@ -110,6 +110,14 @@ fi
 WORKERS=$(sed -n -E 's/^[[:space:]]*workers[[:space:]]+([0-9]+).*/\1/p' $TMP_FILE | head -1)
 THREADS=$((1 + ${WORKERS:-0}))
 
+# VPP sees a DPDK port's link go down only when it polls the port's link
+# state, every 3 s by default, and a failover waits as long. Seconds, at
+# least 0.001.
+VPP_LINK_POLL_INTERVAL=${VPP_LINK_POLL_INTERVAL:-0.1}
+[[ "$VPP_LINK_POLL_INTERVAL" =~ ^[0-9]*\.?[0-9]+$ ]] && \
+    awk -v s="$VPP_LINK_POLL_INTERVAL" 'BEGIN { exit !(s >= 0.001) }' || \
+    error "VPP_LINK_POLL_INTERVAL must be a number of seconds, at least 0.001, got '$VPP_LINK_POLL_INTERVAL'"
+
 # Every buffer the DPDK rings can hold comes from the pool: an RX ring stays
 # full, and a TX ring frees its buffers only once nearly full. A pool smaller
 # than its rings drains, and VPP then stops sending.
@@ -120,6 +128,7 @@ RING_BUF=0
 
 IDX=0
 upd_startup """dpdk {
+	link-state-poll-interval $VPP_LINK_POLL_INTERVAL
 	dev default {
 	    num-tx-desc $TX_DESC
 	}
