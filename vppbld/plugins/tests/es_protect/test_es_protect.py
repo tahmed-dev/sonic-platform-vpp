@@ -9,6 +9,7 @@ from framework import VppTestCase
 from asfframework import VppTestRunner
 from config import config
 from vpp_bond_interface import VppBondInterface
+from vpp_bvi_interface import VppBviInterface
 from vpp_l2 import L2_PORT_TYPE
 from vpp_neighbor import VppNeighbor
 from vpp_papi import VppEnum
@@ -38,6 +39,8 @@ UNKNOWN_MAC = "00:00:00:ee:00:01"  # in no L2 FIB: unknown unicast
 LEARNED_MAC = "00:00:00:ee:00:02"  # learned behind the ES port
 LOCAL_RMAC = "02:00:00:00:00:aa"
 PEER_RMACS = ["02:00:00:00:01:01", "02:00:00:00:01:02"]
+# a source-independent (decap-any) tunnel to L2, SONiC's VPP patch 0017
+VXLAN_DECAP_ANY_L2 = 1 << 31 | 1
 
 
 @unittest.skipIf("vxlan" in config.excluded_plugins, "Exclude VXLAN plugin tests")
@@ -439,29 +442,228 @@ class TestEsProtect(VppTestCase):
         )
         self.check_encap(rx, L2_VNI, sent=known)
 
-        # unless the port is isolated from it: it shares the ES then
+        # unless the port is isolated from it: it shares the ES then, and
+        # what it sends stays on the port
         self.vapi.es_protect_port_isolation_set(
             sw_if_index=self.pg1.sw_if_index, n_peers=1, peers=[other]
         )
-        self.send_and_assert_no_replies(
-            self.pg0, [self.from_peer(other, L2_VNI, known[0])]
+        self.send_and_expect(
+            self.pg0, [self.from_peer(other, L2_VNI, known[0])], self.pg1
         )
 
     def test_protection_from_peer(self):
-        """Protection path: a frame from an ES peer does not go back"""
+        """Protection path: a frame from an ES peer stays on the port"""
         self.protect(admin=self.admin.ES_PROTECT_ADMIN_PROTECTION)
-        from_peer_drops = (
-            "/err/es-protect-l2-out-ip4/from an ES peer, on the protection path"
-        )
-        drops = self.errors(from_peer_drops)
+        kept = "/err/es-protect-l2-out-ip4/from an ES peer, not redirected"
+        n = self.errors(kept)
         known = self.flows(self.pg2, HOST_MAC, 4)
+        for peer in self.peers:
+            rx = self.send_and_expect(
+                self.pg0, [self.from_peer(peer, L2_VNI, p) for p in known], self.pg1
+            )
+            self.assertEqual([bytes(p) for p in rx], [bytes(p) for p in known])
+        self.assertEqual(self.errors(kept), n + 2 * len(known))
+
+        # a port that is down drops it rather than send it back
+        self.pg1.admin_down()
         for peer in self.peers:
             self.send_and_assert_no_replies(
                 self.pg0,
                 [self.from_peer(peer, L2_VNI, p) for p in known],
-                remark="from an ES peer",
+                remark="from an ES peer, port down",
             )
-        self.assertEqual(self.errors(from_peer_drops), drops + 2 * len(known))
+        self.assertEqual(self.errors(kept), n + 4 * len(known))
+
+    def l3_vni_decap(self, vtep, bd_id, ip6=False, decap_any=False):
+        """An L3 VNI tunnel from vtep as the SAI driver makes it: alone in a
+        bridge domain whose BVI routes what it decapsulates"""
+        src = self.pg0.local_ip6 if ip6 else self.vtep
+        tunnel = VppVxlanTunnel(
+            self,
+            src=src,
+            dst=vtep,
+            vni=L3_VNI,
+            decap_next_index=VXLAN_DECAP_ANY_L2 if decap_any else 0xFFFFFFFF,
+        )
+        tunnel.add_vpp_config()
+        tunnel.admin_up()
+        bvi = VppBviInterface(self)
+        bvi.admin_up()
+        if ip6:
+            self.vapi.sw_interface_ip6_enable_disable(
+                sw_if_index=bvi.sw_if_index, enable=1
+            )
+        else:
+            bvi.config_ip4()
+        self.vapi.bridge_domain_add_del_v2(
+            bd_id=bd_id, is_add=1, flood=1, uu_flood=1, forward=1, learn=0
+        )
+        self.vapi.sw_interface_set_l2_bridge(
+            rx_sw_if_index=bvi.sw_if_index, bd_id=bd_id, port_type=L2_PORT_TYPE.BVI
+        )
+        self.vapi.sw_interface_set_l2_bridge(
+            rx_sw_if_index=tunnel.sw_if_index, bd_id=bd_id
+        )
+        return tunnel, bvi, bd_id
+
+    def l3_vni_decap_del(self, decap):
+        tunnel, bvi, bd_id = decap
+        for itf in (tunnel, bvi):
+            self.vapi.sw_interface_set_l2_bridge(
+                rx_sw_if_index=itf.sw_if_index, bd_id=bd_id, enable=0
+            )
+        self.vapi.bridge_domain_add_del_v2(bd_id=bd_id, is_add=0)
+        bvi.unconfig_ip4()
+        bvi.remove_vpp_config()
+        tunnel.remove_vpp_config()
+
+    def routed_from(self, vtep, decap, l3, n=8):
+        """Frames vtep routes in the L3 VNI to the BVI of decap"""
+        inner = [
+            Ether(src="02:00:00:00:02:01", dst=decap[1].local_mac)
+            / l3
+            / UDP(sport=3000 + i, dport=4000)
+            / Raw(b"\x22" * 64)
+            for i in range(n)
+        ]
+        if ":" not in vtep:
+            return [self.from_peer(vtep, L3_VNI, p) for p in inner]
+        host = next(h for h in self.pg0.remote_hosts if h.ip6 == vtep)
+        return [
+            Ether(src=host.mac, dst=self.pg0.local_mac)
+            / IPv6(src=vtep, dst=self.pg0.local_ip6)
+            / UDP(sport=12345, dport=VXLAN_PORT)
+            / VXLAN(vni=L3_VNI, flags=0x8)
+            / p
+            for p in inner
+        ]
+
+    def test_protection_routed_decap_any(self):
+        """Protection path: a routed frame is from its outer source"""
+        # the ES peer's tunnel decapsulates for VTEPs with no tunnel too
+        decap = self.l3_vni_decap(self.peers[0], 30, decap_any=True)
+        l3 = IP(src="10.40.0.1", dst=self.host_ip, ttl=64)
+        try:
+            self.protect(admin=self.admin.ES_PROTECT_ADMIN_PROTECTION)
+            self.send_and_expect(
+                self.pg0, self.routed_from(self.peers[0], decap, l3), self.pg1
+            )
+            # one from a VTEP outside the ES goes to the peers
+            rx = self.send_and_expect(
+                self.pg0, self.routed_from(self.pg0.remote_ip4, decap, l3), self.pg0
+            )
+            self.check_encap(rx, L3_VNI)
+        finally:
+            self.protect(NO_GROUP)
+            self.l3_vni_decap_del(decap)
+
+    def test_protection_routed_from_peer(self):
+        """Protection path: a frame an ES peer routes here stays on the port"""
+        other = self.pg0.remote_ip4
+        decaps = {
+            vtep: self.l3_vni_decap(vtep, 30 + i)
+            for i, vtep in enumerate(self.peers + [other])
+        }
+        kept = "/err/es-protect-l2-out-ip4/from an ES peer, not redirected"
+        marked = "/err/es-protect-ip4-peer/routed from an ES peer"
+        l3 = IP(src="10.40.0.1", dst=self.host_ip, ttl=64)
+        try:
+            # on the primary path nothing is marked
+            self.protect(admin=self.admin.ES_PROTECT_ADMIN_AUTO)
+            n_marked = self.errors(marked)
+            pkts = self.routed_from(self.peers[0], decaps[self.peers[0]], l3)
+            self.send_and_expect(self.pg0, pkts, self.pg1)
+            self.assertEqual(self.errors(marked), n_marked)
+
+            self.protect(admin=self.admin.ES_PROTECT_ADMIN_PROTECTION)
+            n_kept = self.errors(kept)
+            for peer in self.peers:
+                pkts = self.routed_from(peer, decaps[peer], l3)
+                rx = self.send_and_expect(self.pg0, pkts, self.pg1)
+                for p in rx:
+                    self.assertEqual(p[Ether].dst, HOST_MAC)
+                    self.assertEqual(p[Ether].src, self.bvi0.local_mac)
+                    self.assertEqual(p[IP].dst, self.host_ip)
+                    self.assertEqual(p[IP].ttl, 63)
+            self.assertEqual(self.errors(kept), n_kept + 2 * len(pkts))
+            self.assertEqual(self.errors(marked), n_marked + 2 * len(pkts))
+
+            # a port that is down drops it rather than send it back
+            self.pg1.admin_down()
+            self.send_and_assert_no_replies(
+                self.pg0,
+                self.routed_from(self.peers[0], decaps[self.peers[0]], l3),
+                remark="routed from an ES peer, port down",
+            )
+            self.pg1.admin_up()
+
+            # from a VTEP outside the ES it goes to the peers, even if the
+            # VTEP shares another ES and so has a mark
+            self.vapi.es_protect_nhg_set(
+                nhg_id=3, n_peers=1, peers=self.make_peers(self.vtep, [other])
+            )
+            n_marked = self.errors(marked)
+            pkts = self.routed_from(other, decaps[other], l3)
+            for shares_an_es in (True, False):
+                rx = self.send_and_expect(self.pg0, pkts, self.pg0)
+                self.check_encap(rx, L3_VNI)
+                for p in rx:
+                    inner = p[VXLAN].payload
+                    self.assertEqual(
+                        inner[Ether].dst, PEER_RMACS[self.peers.index(p[IP].dst)]
+                    )
+                    self.assertEqual(inner[IP].ttl, 63)
+                if shares_an_es:
+                    self.assertEqual(self.errors(marked), n_marked + len(pkts))
+                    self.vapi.es_protect_nhg_del(nhg_id=3)
+            self.assertEqual(self.errors(marked), n_marked + len(pkts))
+
+            # one the port is isolated from is an ES peer
+            self.vapi.es_protect_port_isolation_set(
+                sw_if_index=self.pg1.sw_if_index, n_peers=1, peers=[other]
+            )
+            self.send_and_expect(self.pg0, pkts, self.pg1)
+        finally:
+            self.protect(NO_GROUP)
+            for decap in decaps.values():
+                self.l3_vni_decap_del(decap)
+
+    def test_protection_routed_from_peer_ip6(self):
+        """Protection path: an IPv6 frame an IPv6 ES peer routes here stays"""
+        peers6 = [h.ip6 for h in self.pg0.remote_hosts[1:3]]
+        self.vapi.es_protect_nhg_set(
+            nhg_id=6, n_peers=2, peers=self.make_peers(self.pg0.local_ip6, peers6)
+        )
+        self.bvi0.config_ip6()
+        self.vapi.sw_interface_ip6nd_ra_config(
+            sw_if_index=self.bvi0.sw_if_index, suppress=1
+        )
+        neighbor = VppNeighbor(
+            self, self.bvi0.sw_if_index, HOST_MAC, self.bvi0.remote_ip6
+        )
+        neighbor.add_vpp_config()
+        decap = self.l3_vni_decap(peers6[0], 30, ip6=True)
+        # past the MLD reports of the BVIs, which are IPv6 now
+        self.sleep(1.5)
+        marked = "/err/es-protect-ip6-peer/routed from an ES peer"
+        try:
+            self.protect(nhg_id=6, admin=self.admin.ES_PROTECT_ADMIN_PROTECTION)
+            n_marked = self.errors(marked)
+            l3 = IPv6(src="2001:db8::1", dst=self.bvi0.remote_ip6, hlim=64)
+            rx = self.send_and_expect(
+                self.pg0, self.routed_from(peers6[0], decap, l3), self.pg1
+            )
+            for p in rx:
+                self.assertEqual(p[Ether].dst, HOST_MAC)
+                self.assertEqual(p[IPv6].hlim, 63)
+            self.assertEqual(self.errors(marked), n_marked + len(rx))
+        finally:
+            self.protect(NO_GROUP)
+            self.vapi.es_protect_nhg_del(nhg_id=6)
+            self.l3_vni_decap_del(decap)
+            neighbor.remove_vpp_config()
+            # the address held IPv6 on: it goes with it
+            self.bvi0.unconfig_ip6()
 
     def test_intf_enable(self):
         """Enabling an interface again adds the nodes once, and restores them"""

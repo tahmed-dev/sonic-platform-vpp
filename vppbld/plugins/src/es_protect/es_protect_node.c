@@ -27,17 +27,23 @@
  *   port isolated from the remote VTEP the frame came from (split horizon);
  * - protection path: BUM the flood list also carries to the ES peers is
  *   dropped: broadcast and multicast, and unknown unicast from a local port
- *   or the BVI of a bridge domain with an L2 VNI. A frame from an ES peer is
- *   dropped too, so that an L2 frame cannot loop between peers whose ports
- *   are both down; a routed frame has lost its tunnel to routing and is
- *   redirected, its TTL bounds such a loop. The rest goes to an ES peer,
- *   chosen by flow hash: a bridged frame in the bridge domain's L2 VNI, a
- *   routed one (from the bridge domain's BVI) in its L3 VNI with the peer's
- *   router MAC as destination.
+ *   or the BVI of a bridge domain with an L2 VNI. A frame from an ES peer
+ *   stays on the port, which sends it if up and drops it if down: a frame
+ *   goes to an ES peer once at most, so it cannot loop between peers that
+ *   are both on the protection path. A routed frame has lost its tunnel to
+ *   routing: it is from the ES peer of its mark. The rest goes to an ES
+ *   peer, chosen by flow hash: a bridged frame in the bridge domain's L2
+ *   VNI, a routed one (from the bridge domain's BVI) in its L3 VNI with the
+ *   peer's router MAC as destination.
  * es-protect-l2-in-*, on the L2 input arcs: rx drop (single-active).
  * es-protect-group-output, the output of a remote VTEP group interface:
  *   known unicast goes to a member, BUM is dropped (the flood list carries
  *   it to every remote VTEP).
+ * es-protect-ip4-peer, es-protect-ip6-peer, on the IP unicast arcs of every
+ *   BVI: while a port is on the protection path, a frame the BVI routes from
+ *   a VXLAN tunnel gets the mark of the ES peer it came from, its outer
+ *   source. The tunnel is the only other member of the BVI's bridge domain,
+ *   as in the bridge domain that decapsulates an L3 VNI.
  */
 
 #include <vnet/feature/feature.h>
@@ -52,12 +58,13 @@
   _ (NON_DF, "tunnel-terminated BUM, not the DF")                             \
   _ (SPLIT_HORIZON, "tunnel-terminated BUM from an ES peer")                  \
   _ (PROTECTION_BUM, "BUM on the protection path")                            \
-  _ (PROTECTION_FROM_PEER, "from an ES peer, on the protection path")         \
+  _ (PROTECTION_FROM_PEER, "from an ES peer, not redirected")                 \
   _ (NO_PEER, "no ES peer")                                                   \
   _ (NO_VNI, "no VNI for the bridge domain")                                  \
   _ (NO_HEADROOM, "no room for the VXLAN header")                             \
   _ (GROUP_SENT, "sent to a remote VTEP group member")                        \
-  _ (GROUP_BUM, "BUM on a remote VTEP group")
+  _ (GROUP_BUM, "BUM on a remote VTEP group")                                 \
+  _ (PEER_MARKED, "routed from an ES peer")
 
 typedef enum
 {
@@ -105,6 +112,8 @@ format_es_protect_trace (u8 *s, va_list *args)
   if (t->vni)
     s = format (s, " vni %d peer %U%s", t->vni, format_ip46_address, &t->peer,
 		IP46_TYPE_ANY, t->routed ? " routed" : "");
+  else if (t->error == ES_PROTECT_ERROR_PROTECTION_FROM_PEER)
+    s = format (s, " peer %U", format_ip46_address, &t->peer, IP46_TYPE_ANY);
   return s;
 }
 
@@ -189,7 +198,10 @@ es_protect_to_peer (vlib_main_t *vm, es_protect_main_t *em, vlib_buffer_t *b,
   return ES_PROTECT_N_ERROR;
 }
 
-/* A frame for a port on the protection path; see the top of the file */
+/*
+ * A frame for a port on the protection path; see the top of the file.
+ * PROTECTION_FROM_PEER leaves the frame on the port.
+ */
 static_always_inline u32
 es_protect_protection (vlib_main_t *vm, es_protect_main_t *em,
 		       vlib_buffer_t *b, const es_protect_port_t *port,
@@ -200,10 +212,6 @@ es_protect_protection (vlib_main_t *vm, es_protect_main_t *em,
   if (ethernet_address_cast (e->dst_address))
     return ES_PROTECT_ERROR_PROTECTION_BUM;
 
-  vxlan_tunnel_t *tunnel = es_protect_rx_tunnel (em, b);
-  if (tunnel && es_protect_is_es_peer (em, port, &tunnel->dst))
-    return ES_PROTECT_ERROR_PROTECTION_FROM_PEER;
-
   /* l2-flood keeps a frame from a tunnel (split horizon group 1) off the
    * other tunnels, but not one from a local port or the BVI */
   const es_protect_bd_t *bd =
@@ -211,6 +219,15 @@ es_protect_protection (vlib_main_t *vm, es_protect_main_t *em,
   if (vnet_buffer (b)->l2.shg == 0 && bd && bd->l2_vni &&
       es_protect_is_bum (b, sw_if_index, bum))
     return ES_PROTECT_ERROR_PROTECTION_BUM;
+
+  vxlan_tunnel_t *tunnel = es_protect_rx_tunnel (em, b);
+  const ip46_address_t *from =
+    tunnel ? &tunnel->dst : es_protect_buffer_peer (em, b);
+  if (from && es_protect_is_es_peer (em, port, from))
+    {
+      t->peer = *from;
+      return ES_PROTECT_ERROR_PROTECTION_FROM_PEER;
+    }
 
   return es_protect_to_peer (vm, em, b, port->nhg_id, bd,
 			     es_protect_is_routed (b), next, t);
@@ -224,7 +241,7 @@ es_protect_l2_out_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
   u32 n_left = frame->n_vectors, *from = vlib_frame_vector_args (frame);
   vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b = bufs;
   u16 nexts[VLIB_FRAME_SIZE], *next = nexts;
-  u32 n_protected = 0;
+  u32 n_protected = 0, n_from_peer = 0;
 
   vlib_get_buffers (vm, from, bufs, n_left);
 
@@ -267,6 +284,12 @@ es_protect_l2_out_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      n_protected++;
 	      t.error = ES_PROTECT_ERROR_PROTECTED;
 	    }
+	  else if (error == ES_PROTECT_ERROR_PROTECTION_FROM_PEER)
+	    {
+	      n_from_peer++;
+	      t.error = error;
+	      error = ES_PROTECT_N_ERROR;
+	    }
 	}
 
       if (error != ES_PROTECT_N_ERROR)
@@ -289,6 +312,9 @@ es_protect_l2_out_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 
   vlib_node_increment_counter (vm, node->node_index,
 			       ES_PROTECT_ERROR_PROTECTED, n_protected);
+  vlib_node_increment_counter (vm, node->node_index,
+			       ES_PROTECT_ERROR_PROTECTION_FROM_PEER,
+			       n_from_peer);
   vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
   return frame->n_vectors;
 }
@@ -466,3 +492,156 @@ VLIB_REGISTER_NODE (es_protect_group_output_node) = {
     [ES_PROTECT_NEXT_IP6_LOOKUP] = "ip6-lookup",
   },
 };
+
+typedef struct
+{
+  u32 sw_if_index;
+  u8 mark;
+  ip46_address_t peer;
+} es_protect_peer_trace_t;
+
+static u8 *
+format_es_protect_peer_trace (u8 *s, va_list *args)
+{
+  CLIB_UNUSED (vlib_main_t * vm) = va_arg (*args, vlib_main_t *);
+  CLIB_UNUSED (vlib_node_t * node) = va_arg (*args, vlib_node_t *);
+  es_protect_peer_trace_t *t = va_arg (*args, es_protect_peer_trace_t *);
+
+  s = format (s, "es-protect-peer: sw_if_index %d", t->sw_if_index);
+  if (t->mark)
+    s = format (s, " from ES peer %U mark %d", format_ip46_address, &t->peer,
+		IP46_TYPE_ANY, t->mark);
+  return s;
+}
+
+/* The VXLAN tunnel a BVI routes from: the only other member of its bridge
+ * domain, as in the bridge domain that decapsulates an L3 VNI */
+static_always_inline const vxlan_tunnel_t *
+es_protect_bvi_tunnel (es_protect_main_t *em, u32 bvi)
+{
+  l2input_main_t *l2im = &l2input_main;
+  const l2_flood_member_t *m;
+
+  if (bvi >= vec_len (l2im->configs))
+    return 0;
+  const l2_input_config_t *config = vec_elt_at_index (l2im->configs, bvi);
+  if (!l2_input_is_bridge (config) ||
+      config->bd_index >= vec_len (l2im->bd_configs))
+    return 0;
+  const l2_bridge_domain_t *bd =
+    l2input_bd_config_from_index (l2im, config->bd_index);
+  if (!bd || vec_len (bd->members) != 2)
+    return 0;
+  vec_foreach (m, bd->members)
+    if (m->sw_if_index != bvi)
+      return es_protect_tunnel_of (em, m->sw_if_index);
+  return 0;
+}
+
+/*
+ * The mark of the remote VTEP a frame from a tunnel came from: its outer
+ * source, which the VXLAN decapsulation leaves in front of the inner
+ * Ethernet header (after an IPv4 header of 20 bytes, as the decapsulation
+ * takes it). Not the tunnel's destination: a source-independent (decap-any)
+ * tunnel also takes the frames of VTEPs that have no tunnel of their own.
+ */
+static_always_inline u8
+es_protect_outer_mark (es_protect_main_t *em, vlib_buffer_t *b, int is_ip6)
+{
+  word offset = vnet_buffer (b)->l2_hdr_offset -
+		(is_ip6 ? sizeof (ip6_vxlan_header_t) :
+			  sizeof (ip4_vxlan_header_t));
+  ip46_address_t src;
+
+  if (offset < -VLIB_BUFFER_PRE_DATA_SIZE)
+    return 0;
+  if (is_ip6)
+    ip46_address_set_ip6 (&src,
+			  &((ip6_header_t *) (b->data + offset))->src_address);
+  else
+    ip46_address_set_ip4 (&src,
+			  &((ip4_header_t *) (b->data + offset))->src_address);
+  return es_protect_peer_mark (em, &src);
+}
+
+static_always_inline uword
+es_protect_ip_peer_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
+			   vlib_frame_t *frame)
+{
+  es_protect_main_t *em = &es_protect_main;
+  u32 n_left = frame->n_vectors, *from = vlib_frame_vector_args (frame);
+  vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b = bufs;
+  u16 nexts[VLIB_FRAME_SIZE], *next = nexts;
+  const int active = em->n_on_protection != 0 && em->vxm != 0;
+  const vxlan_tunnel_t *tunnel = 0;
+  u32 rx = ~0, n_marked = 0;
+  int is_ip6 = 0;
+
+  vlib_get_buffers (vm, from, bufs, n_left);
+
+  while (n_left > 0)
+    {
+      u8 mark = 0;
+
+      vnet_feature_next_u16 (next, b[0]);
+      if (active)
+	{
+	  if (vnet_buffer (b[0])->sw_if_index[VLIB_RX] != rx)
+	    {
+	      rx = vnet_buffer (b[0])->sw_if_index[VLIB_RX];
+	      tunnel = es_protect_bvi_tunnel (em, rx);
+	      is_ip6 = tunnel && !ip46_address_is_ip4 (&tunnel->dst);
+	    }
+	  if (tunnel)
+	    mark = es_protect_outer_mark (em, b[0], is_ip6);
+	  if (mark)
+	    {
+	      b[0]->flags |= ES_PROTECT_BUFFER_F_PEER;
+	      es_protect_buffer_mark (b[0]) = mark;
+	      n_marked++;
+	    }
+	}
+
+      if (PREDICT_FALSE (b[0]->flags & VLIB_BUFFER_IS_TRACED))
+	{
+	  es_protect_peer_trace_t *t =
+	    vlib_add_trace (vm, node, b[0], sizeof (*t));
+	  t->sw_if_index = vnet_buffer (b[0])->sw_if_index[VLIB_RX];
+	  t->mark = mark;
+	  t->peer = em->peer_marks[mark];
+	}
+
+      b++;
+      next++;
+      n_left--;
+    }
+
+  vlib_node_increment_counter (vm, node->node_index,
+			       ES_PROTECT_ERROR_PEER_MARKED, n_marked);
+  vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
+  return frame->n_vectors;
+}
+
+#define _(af)                                                                 \
+  VLIB_NODE_FN (es_protect_##af##_peer_node)                                  \
+  (vlib_main_t * vm, vlib_node_runtime_t * node, vlib_frame_t * frame)       \
+  {                                                                           \
+    return es_protect_ip_peer_inline (vm, node, frame);                       \
+  }                                                                           \
+  VLIB_REGISTER_NODE (es_protect_##af##_peer_node) = {                        \
+    .name = "es-protect-" #af "-peer",                                        \
+    .vector_size = sizeof (u32),                                              \
+    .format_trace = format_es_protect_peer_trace,                             \
+    .type = VLIB_NODE_TYPE_INTERNAL,                                          \
+    .n_errors = ES_PROTECT_N_ERROR,                                           \
+    .error_strings = es_protect_error_strings,                                \
+  };                                                                          \
+  VNET_FEATURE_INIT (es_protect_##af##_peer_feat, static) = {                 \
+    .arc_name = #af "-unicast",                                               \
+    .node_name = "es-protect-" #af "-peer",                                   \
+    .runs_before = VNET_FEATURES (#af "-lookup"),                             \
+  };
+
+_ (ip4)
+_ (ip6)
+#undef _

@@ -14,7 +14,7 @@ VPP_VERSION_BASE = 2606
 # drift.
 # .mh: the es_protect plugin and patch 0030 of the EVPN multihoming branch,
 # which no pre-built deb has
-VPP_VERSION = $(VPP_VERSION_BASE)-0.29.mh1
+VPP_VERSION = $(VPP_VERSION_BASE)-0.29.mh2
 VPP_VERSION_SONIC = $(VPP_VERSION)+b1sonic1
 VPP_SRC_PATH = platform/vpp/vppbld
 

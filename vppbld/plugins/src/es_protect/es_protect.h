@@ -139,6 +139,10 @@ typedef struct
 
   es_protect_event_reg_t *event_regs; /* pool */
 
+  /* the ES peers' marks for routed frames, by mark; mark 0 is none */
+  ip46_address_t *peer_marks; /* vec */
+  u32 n_on_protection;	      /* ports on the protection path */
+
   /* the vxlan plugin, resolved once it is loaded */
   vxlan_main_t *vxm;
   u32 vxlan_dev_class_index;
@@ -211,6 +215,21 @@ es_protect_nhg_of (es_protect_main_t *em, u32 nhg_id)
   return p ? pool_elt_at_index (em->nhgs, p[0]) : 0;
 }
 
+/* The VXLAN tunnel an interface is, if it is one */
+static_always_inline vxlan_tunnel_t *
+es_protect_tunnel_of (es_protect_main_t *em, u32 sw_if_index)
+{
+  if (PREDICT_FALSE (em->vxm == 0))
+    return 0;
+  vnet_hw_interface_t *hi =
+    vnet_get_sup_hw_interface_api_visible_or_null (em->vnet_main, sw_if_index);
+  if (!hi || hi->dev_class_index != em->vxlan_dev_class_index)
+    return 0;
+  if (pool_is_free_index (em->vxm->tunnels, hi->dev_instance))
+    return 0;
+  return pool_elt_at_index (em->vxm->tunnels, hi->dev_instance);
+}
+
 /*
  * The VXLAN tunnel a frame came in on, if it was tunnel-terminated: the
  * remote VTEP is its destination.
@@ -218,15 +237,39 @@ es_protect_nhg_of (es_protect_main_t *em, u32 nhg_id)
 static_always_inline vxlan_tunnel_t *
 es_protect_rx_tunnel (es_protect_main_t *em, vlib_buffer_t *b)
 {
-  if (PREDICT_FALSE (em->vxm == 0))
+  return es_protect_tunnel_of (em, vnet_buffer (b)->sw_if_index[VLIB_RX]);
+}
+
+/*
+ * Routing replaces the tunnel a frame came in on with the BVI it is routed
+ * to, so the frame carries the ES peer it came from as a mark: an index of
+ * peer_marks in a byte of vnet_buffer2 that no VPP code uses, valid while
+ * the buffer flag is set. A buffer's flags are reset each time it is used,
+ * the byte is not.
+ */
+#define ES_PROTECT_BUFFER_F_PEER VNET_BUFFER_F_AVAIL9
+#define es_protect_buffer_mark(b) (vnet_buffer2 (b)->unused8)
+
+/* The mark of an ES peer, 0 if it has none */
+static_always_inline u8
+es_protect_peer_mark (es_protect_main_t *em, const ip46_address_t *vtep)
+{
+  u32 i;
+  for (i = 1; i < vec_len (em->peer_marks); i++)
+    if (ip46_address_is_equal (&em->peer_marks[i], vtep))
+      return i;
+  return 0;
+}
+
+/* The ES peer a routed frame came from, if it has a mark */
+static_always_inline const ip46_address_t *
+es_protect_buffer_peer (es_protect_main_t *em, vlib_buffer_t *b)
+{
+  u8 mark = es_protect_buffer_mark (b);
+  if (!(b->flags & ES_PROTECT_BUFFER_F_PEER) || mark == 0 ||
+      mark >= vec_len (em->peer_marks))
     return 0;
-  vnet_hw_interface_t *hi = vnet_get_sup_hw_interface_api_visible_or_null (
-    em->vnet_main, vnet_buffer (b)->sw_if_index[VLIB_RX]);
-  if (!hi || hi->dev_class_index != em->vxlan_dev_class_index)
-    return 0;
-  if (pool_is_free_index (em->vxm->tunnels, hi->dev_instance))
-    return 0;
-  return pool_elt_at_index (em->vxm->tunnels, hi->dev_instance);
+  return &em->peer_marks[mark];
 }
 
 static_always_inline int

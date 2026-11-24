@@ -119,6 +119,19 @@ es_protect_wtr_kick (void)
 			     ES_PROTECT_WTR_EVENT_UPDATE, 0);
 }
 
+/* Commit a port's path; the BVIs mark routed frames only while one protects */
+static void
+es_protect_port_path_set (es_protect_port_t *port, u8 path)
+{
+  es_protect_main_t *em = &es_protect_main;
+
+  if (port->path == ES_PROTECT_PATH_PROTECTION)
+    em->n_on_protection--;
+  if (path == ES_PROTECT_PATH_PROTECTION)
+    em->n_on_protection++;
+  port->path = path;
+}
+
 /*
  * Choose the committed path of a port from its configuration and the state
  * of the port. hw_event is set when the call comes from a port event or the
@@ -138,7 +151,7 @@ es_protect_port_eval (u32 sw_if_index, int hw_event, int link_up)
 
   if (port->nhg_id == ~0)
     {
-      port->path = ES_PROTECT_PATH_NA;
+      es_protect_port_path_set (port, ES_PROTECT_PATH_NA);
       port->wtr_deadline = 0;
       return;
     }
@@ -189,10 +202,55 @@ es_protect_port_eval (u32 sw_if_index, int hw_event, int link_up)
   if (path != port->path)
     {
       u8 previous = port->path;
-      port->path = path;
+      es_protect_port_path_set (port, path);
       if (hw_event && previous != ES_PROTECT_PATH_NA)
 	es_protect_send_event (sw_if_index, previous, path, reason);
     }
+}
+
+/*
+ * Give every ES peer, of a protection group or an isolation list, a mark
+ * for the routed frames that come from it, and take it from VTEPs that are
+ * peers no more. A peer keeps its mark, so a frame on its way keeps its
+ * meaning. 255 marks at most: a peer beyond them has none.
+ */
+static void
+es_protect_peer_marks_update (void)
+{
+  es_protect_main_t *em = &es_protect_main;
+  ip46_address_t *peers = 0, *a, *m;
+  es_protect_nhg_t *nhg;
+  es_protect_peer_t *peer;
+  es_protect_port_t *port;
+
+  pool_foreach (nhg, em->nhgs)
+    vec_foreach (peer, nhg->peers)
+      vec_add1 (peers, peer->dst);
+  vec_foreach (port, em->ports)
+    if (port->in_use)
+      vec_append (peers, port->isolated);
+
+  for (m = em->peer_marks + 1; m < vec_end (em->peer_marks); m++)
+    {
+      vec_foreach (a, peers)
+	if (ip46_address_is_equal (a, m))
+	  break;
+      if (a == vec_end (peers))
+	ip46_address_reset (m);
+    }
+  vec_foreach (a, peers)
+    {
+      if (es_protect_peer_mark (em, a))
+	continue;
+      for (m = em->peer_marks + 1; m < vec_end (em->peer_marks); m++)
+	if (ip46_address_is_zero (m))
+	  break;
+      if (m < vec_end (em->peer_marks))
+	*m = *a;
+      else if (vec_len (em->peer_marks) <= 255)
+	vec_add1 (em->peer_marks, *a);
+    }
+  vec_free (peers);
 }
 
 int
@@ -214,6 +272,7 @@ es_protect_nhg_set (u32 nhg_id, es_protect_peer_t *peers)
     }
   vec_free (nhg->peers);
   nhg->peers = vec_dup (peers);
+  es_protect_peer_marks_update ();
   return 0;
 }
 
@@ -238,6 +297,7 @@ es_protect_nhg_del (u32 nhg_id)
   vec_free (nhg->peers);
   hash_unset (em->nhg_by_id, nhg_id);
   pool_put (em->nhgs, nhg);
+  es_protect_peer_marks_update ();
   return 0;
 }
 
@@ -354,6 +414,7 @@ es_protect_port_isolation_set (u32 sw_if_index, ip46_address_t *peers)
   es_protect_port_t *port = es_protect_port_get (sw_if_index, 1);
   vec_free (port->isolated);
   port->isolated = vec_dup (peers);
+  es_protect_peer_marks_update ();
   es_protect_resolve_vxlan ();
   return 0;
 }
@@ -545,18 +606,43 @@ es_protect_hw_link_up_down (vnet_main_t *vnm, u32 hw_if_index, u32 flags)
 
 VNET_HW_INTERFACE_LINK_UP_DOWN_FUNCTION (es_protect_hw_link_up_down);
 
+static const char *es_protect_peer_arcs[][2] = {
+  { "ip4-unicast", "es-protect-ip4-peer" },
+  { "ip6-unicast", "es-protect-ip6-peer" },
+};
+
 static clib_error_t *
 es_protect_sw_interface_add_del (vnet_main_t *vnm, u32 sw_if_index,
 				 u32 is_add)
 {
   es_protect_main_t *em = &es_protect_main;
+  int i;
 
   if (is_add)
-    return 0;
+    {
+      /* The BVIs mark the frames they route from an ES peer's tunnel */
+      vnet_sw_interface_t *si = vnet_get_sw_interface (vnm, sw_if_index);
+      if (si->type != VNET_SW_INTERFACE_TYPE_HARDWARE)
+	return 0;
+      vnet_hw_interface_t *hi = vnet_get_hw_interface (vnm, si->hw_if_index);
+      vnet_device_class_t *dc =
+	vnet_get_device_class (vnm, hi->dev_class_index);
+      if (dc->name && !strcmp (dc->name, "BVI"))
+	for (i = 0; i < ARRAY_LEN (es_protect_peer_arcs); i++)
+	  vnet_feature_enable_disable (es_protect_peer_arcs[i][0],
+				       es_protect_peer_arcs[i][1],
+				       sw_if_index, 1, 0, 0);
+      return 0;
+    }
   if (sw_if_index < vec_len (em->ports) && em->ports[sw_if_index].in_use)
     {
-      vec_free (em->ports[sw_if_index].isolated);
-      clib_memset (&em->ports[sw_if_index], 0, sizeof (em->ports[0]));
+      es_protect_port_t *port = &em->ports[sw_if_index];
+      int isolated = vec_len (port->isolated) != 0;
+      es_protect_port_path_set (port, ES_PROTECT_PATH_NA);
+      vec_free (port->isolated);
+      clib_memset (port, 0, sizeof (*port));
+      if (isolated)
+	es_protect_peer_marks_update ();
     }
   if (sw_if_index < vec_len (em->vlan_members))
     clib_memset (&em->vlan_members[sw_if_index], 0,
@@ -613,6 +699,7 @@ es_protect_init (vlib_main_t *vm)
   em->vnet_main = vnet_get_main ();
   em->nhg_by_id = hash_create (0, sizeof (uword));
   em->bd_by_id = hash_create (0, sizeof (uword));
+  vec_validate (em->peer_marks, 0);
   em->vxlan_dev_class_index = ~0;
   em->wtr_process_node_index = es_protect_wtr_process_node.index;
   return es_protect_api_hookup (vm);
