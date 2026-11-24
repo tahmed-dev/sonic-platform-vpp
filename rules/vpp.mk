@@ -12,7 +12,9 @@ VPP_VERSION_BASE = 2606
 # downstream sonic-buildimage builds will silently pull stale debs that
 # pre-date the new patch series/plugin changes and end up with VPP/SAI CRC
 # drift.
-VPP_VERSION = $(VPP_VERSION_BASE)-0.29
+# .mh: the es_protect plugin and patch 0030 of the EVPN multihoming branch,
+# which no pre-built deb has
+VPP_VERSION = $(VPP_VERSION_BASE)-0.29.mh1
 VPP_VERSION_SONIC = $(VPP_VERSION)+b1sonic1
 VPP_SRC_PATH = platform/vpp/vppbld
 
