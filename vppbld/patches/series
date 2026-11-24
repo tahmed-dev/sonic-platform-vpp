@@ -128,3 +128,7 @@
 0028-sflow-switch-wide-drop-monitoring-for-sonic.patch
 # Publish the front-panel TAP after its cold-start MTU and admin state are set.
 0029-linux-cp-publish-initially-down-taps-after-setup.patch
+# 30. vlibmemory: a socket client read returns -1 when VPP closes the API
+#     socket (EOF) or, waiting, when EAGAIN outlasts the timeout, instead of
+#     spinning forever, so saivpp fails the request when VPP goes away.
+0030-vlibmemory-stop-a-socket-client-read-on-EOF-or-timeout.patch

@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tamer Ahmed <tamerahmed@microsoft.com>
+Date: Mon, 23 Nov 2026 17:30:00 -0800
+Subject: [PATCH] vlibmemory: stop a socket client read on EOF or timeout
+
+vl_socket_client_read_internal() loops until it has read a whole message.
+A read that returns 0 (VPP closed the API socket) added nothing and looped
+again, and EAGAIN looped without checking the wait timeout, so an API
+client such as saivpp spun at 100% CPU forever when VPP went away in the
+middle of a reply, instead of failing the request.
+
+Return -1 on EOF, and on EAGAIN once the wait timeout has passed.
+
+Signed-off-by: Tamer Ahmed <tamerahmed@microsoft.com>
+---
+diff --git a/src/vlibmemory/socket_client.c b/src/vlibmemory/socket_client.c
+index c5a407607..46890a4d1 100644
+--- a/src/vlibmemory/socket_client.c
++++ b/src/vlibmemory/socket_client.c
+@@ -94,12 +94,26 @@ vl_socket_client_read_internal (socket_client_main_t * scm, int wait)
+ 	  if (n < 0)
+ 	    {
+ 	      if (errno == EAGAIN)
+-		continue;
++		{
++		  if (wait && clib_time_now (&scm->clib_time) >= timeout)
++		    {
++		      vec_set_len (scm->socket_rx_buffer, current_rx_index);
++		      return -1;
++		    }
++		  continue;
++		}
+ 
+ 	      clib_unix_warning ("socket_read");
+ 	      vec_set_len (scm->socket_rx_buffer, current_rx_index);
+ 	      return -1;
+ 	    }
++	  if (n == 0)
++	    {
++	      /* EOF — peer (VPP) closed the connection */
++	      clib_unix_warning ("socket_read: EOF (peer closed)");
++	      vec_set_len (scm->socket_rx_buffer, current_rx_index);
++	      return -1;
++	    }
+ 	  current_rx_index += n;
+ 	}
+       vec_set_len (scm->socket_rx_buffer, current_rx_index);
+@@ -123,12 +137,26 @@ vl_socket_client_read_internal (socket_client_main_t * scm, int wait)
+ 	  if (n < 0)
+ 	    {
+ 	      if (errno == EAGAIN)
+-		continue;
++		{
++		  if (wait && clib_time_now (&scm->clib_time) >= timeout)
++		    {
++		      vec_set_len (scm->socket_rx_buffer, current_rx_index);
++		      return -1;
++		    }
++		  continue;
++		}
+ 
+ 	      clib_unix_warning ("socket_read");
+ 	      vec_set_len (scm->socket_rx_buffer, current_rx_index);
+ 	      return -1;
+ 	    }
++	  if (n == 0)
++	    {
++	      /* EOF — peer (VPP) closed the connection */
++	      clib_unix_warning ("socket_read: EOF (peer closed)");
++	      vec_set_len (scm->socket_rx_buffer, current_rx_index);
++	      return -1;
++	    }
+ 	  current_rx_index += n;
+ 	}
+       vec_set_len (scm->socket_rx_buffer, current_rx_index);
