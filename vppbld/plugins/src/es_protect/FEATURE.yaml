@@ -1,0 +1,11 @@
+name: es_protect
+maintainer: SONiC-VPP contributors
+features:
+  - remote VTEP groups: an L2 interface per group and bridge domain sending known unicast to a member, by flow hash
+  - bridge port protection: a port's traffic switched to a group of ES peers, by admin mode or, in hardware mode, by the port's link state with revertive / wait to restore
+  - designated forwarder: tunnel-terminated BUM dropped by a non-DF port or VLAN member
+  - split horizon: tunnel-terminated BUM from an isolated ES peer dropped
+  - single-active: rx / tx drop of a port or VLAN member
+description: "EVPN multihoming data plane for the SAI EVPN-MH model"
+state: experimental
+properties: [API, CLI, MULTITHREAD]

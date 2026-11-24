@@ -1,0 +1,233 @@
+/*
+ * Copyright (c) 2026 SONiC-VPP contributors
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at:
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*
+ * EVPN multihoming data plane of the SAI EVPN-MH model
+ * (SAI doc/tunnel/SAI-Proposal-EVPN-Multihoming.md):
+ * - remote VTEP groups (bridge port next hop groups) and the bridge ports
+ *   whose MACs point at them,
+ * - bridge port protection: an ES bridge port's traffic switched to a
+ *   group of ES peers, by software (admin mode) or hardware (link state),
+ * - designated forwarder (tunnel-terminated BUM drop), split horizon
+ *   (isolation from a peer), single-active (rx/tx drop).
+ */
+
+option version = "1.0.0";
+import "vnet/interface_types.api";
+import "vnet/ip/ip_types.api";
+import "vnet/ethernet/ethernet_types.api";
+
+enum es_protect_mode : u8
+{
+  ES_PROTECT_MODE_SOFTWARE = 0,
+  ES_PROTECT_MODE_HARDWARE = 1,
+};
+
+enum es_protect_admin : u8
+{
+  ES_PROTECT_ADMIN_AUTO = 0,
+  ES_PROTECT_ADMIN_PRIMARY = 1,
+  ES_PROTECT_ADMIN_PROTECTION = 2,
+};
+
+enum es_protect_state : u8
+{
+  ES_PROTECT_STATE_PRIMARY = 0,
+  ES_PROTECT_STATE_PROTECTION = 1,
+  ES_PROTECT_STATE_NOT_APPLICABLE = 2,
+};
+
+enum es_protect_reason : u8
+{
+  ES_PROTECT_REASON_PRIMARY_FAILURE = 0,
+  ES_PROTECT_REASON_PRIMARY_RECOVERY = 1,
+  ES_PROTECT_REASON_SWITCHOVER_FAILED = 2,
+};
+
+/** \brief A remote VTEP of a group
+    @param src - local VTEP address, the outer source
+    @param dst - remote VTEP address, the outer destination
+    @param udp_port - VXLAN UDP destination port
+    @param rmac - inner destination MAC of routed packets sent to the peer
+*/
+typedef es_protect_peer
+{
+  vl_api_address_t src;
+  vl_api_address_t dst;
+  u16 udp_port;
+  vl_api_mac_address_t rmac;
+};
+
+/** \brief Create a remote VTEP group, or replace its members */
+autoreply define es_protect_nhg_set
+{
+  u32 client_index;
+  u32 context;
+  u32 nhg_id;
+  u32 n_peers;
+  vl_api_es_protect_peer_t peers[n_peers];
+};
+
+autoreply define es_protect_nhg_del
+{
+  u32 client_index;
+  u32 context;
+  u32 nhg_id;
+};
+
+/** \brief VNIs of a bridge domain
+    @param bd_id - bridge domain
+    @param l2_vni - VNI of bridged traffic, 0 for none
+    @param l3_vni - VNI of routed traffic, 0 for none
+    @param local_rmac - inner source MAC of routed packets
+*/
+autoreply define es_protect_bd_set
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 bd_id;
+  u32 l2_vni;
+  u32 l3_vni;
+  vl_api_mac_address_t local_rmac;
+};
+
+/** \brief Bridge port protection of a port or bond
+    @param nhg_id - protection group, ~0 for none
+    @param mode - software or hardware switchover
+    @param admin - administrative path control
+    @param revertive - hardware mode: go back to the port once it recovers
+    @param wtr_ms - hardware mode: wait to restore time
+*/
+define es_protect_port_protection_set
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  u32 nhg_id;
+  vl_api_es_protect_mode_t mode;
+  vl_api_es_protect_admin_t admin;
+  bool revertive;
+  u32 wtr_ms;
+};
+
+define es_protect_port_protection_set_reply
+{
+  u32 context;
+  i32 retval;
+  vl_api_es_protect_state_t state;
+};
+
+define es_protect_port_state_get
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+};
+
+define es_protect_port_state_get_reply
+{
+  u32 context;
+  i32 retval;
+  vl_api_es_protect_state_t state;
+  bool primary_up;
+};
+
+/** \brief Drop controls
+    @param sw_if_index - a port or bond, or a VLAN member's interface
+    @param is_vlan_member - set for a VLAN member's own controls, which apply
+           on top of those of its port
+    @param tunnel_term_bum_tx_drop - drop tunnel-terminated BUM on egress
+    @param rx_drop - drop all ingress traffic
+    @param tx_drop - drop all egress traffic
+*/
+autoreply define es_protect_port_drop_set
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  bool is_vlan_member;
+  bool tunnel_term_bum_tx_drop;
+  bool rx_drop;
+  bool tx_drop;
+};
+
+/** \brief Remote VTEPs whose tunnel-terminated BUM must not egress a port */
+autoreply define es_protect_port_isolation_set
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  u32 n_peers;
+  vl_api_address_t peers[n_peers];
+};
+
+/** \brief Run the plugin's L2 checks on an interface of a bridge domain */
+autoreply define es_protect_intf_enable_disable
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  bool enable;
+};
+
+/** \brief An L2 interface for one bridge domain that sends known unicast
+    to a member of a remote VTEP group
+*/
+define es_protect_group_if_create
+{
+  u32 client_index;
+  u32 context;
+  u32 nhg_id;
+  u32 bd_id;
+};
+
+define es_protect_group_if_create_reply
+{
+  u32 context;
+  i32 retval;
+  vl_api_interface_index_t sw_if_index;
+};
+
+autoreply define es_protect_group_if_delete
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+};
+
+autoreply define want_es_protect_events
+{
+  u32 client_index;
+  u32 context;
+  bool enable;
+  u32 pid;
+};
+
+/** \brief A hardware-initiated protection switchover */
+define es_protect_event
+{
+  u32 client_index;
+  u32 pid;
+  vl_api_interface_index_t sw_if_index;
+  vl_api_es_protect_state_t previous_state;
+  vl_api_es_protect_state_t current_state;
+  vl_api_es_protect_reason_t reason;
+};
+
+service {
+  rpc want_es_protect_events returns want_es_protect_events_reply
+    events es_protect_event;
+};
